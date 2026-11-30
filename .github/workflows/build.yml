@@ -1,4 +1,5 @@
 name: Build package
+
 on:
   workflow_dispatch:
     inputs:
@@ -14,24 +15,37 @@ permissions:
 
 jobs:
   build:
-    name: Build package
+    name: Build ${{ matrix.arch }} package
     runs-on: windows-2025
-    defaults:
-      run:
-        shell: msys2 {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            target: 32bit
+            pyi_platform: Windows-32bit-intel
+            wheel_tag: win32
+          - arch: x64
+            target: 64bit
+            pyi_platform: Windows-64bit-intel
+            wheel_tag: win_amd64
 
     steps:
-      - name: Set up MinGW
-        uses: msys2/setup-msys2@v2
+      - name: Set up Python
+        uses: actions/setup-python@v6
         with:
-          update: true
-          msystem: MINGW32
-          install: >-
-            base-devel
-            mingw-w64-i686-toolchain
-            mingw-w64-x86_64-toolchain
-            mingw-w64-i686-python
-            mingw-w64-i686-python-pip
+          python-version: '3.15'
+          architecture: ${{ matrix.arch }}
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Upgrade pip and install build tools
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip hatchling
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -40,50 +54,40 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - name: Apply Python 3.15 DLL collection fix
+        shell: pwsh
         run: |
-          curl -fsSL https://github.com/pyinstaller/pyinstaller/commit/dda9f641b3baf912828708cce7a5d87e94905356.patch -o /tmp/python315-fix.patch
-          patch -p1 --dry-run < /tmp/python315-fix.patch
-          patch -p1 < /tmp/python315-fix.patch
+          Invoke-WebRequest `
+            -Uri "https://github.com/pyinstaller/pyinstaller/commit/dda9f641b3baf912828708cce7a5d87e94905356.patch" `
+            -OutFile python315-fix.patch
+          git apply --check python315-fix.patch
+          git apply python315-fix.patch
 
-      - name: Build bootloaders
+      - name: Build bootloader
+        shell: pwsh
         run: |
-          cd bootloader
+          $env:CFLAGS = "/DPSAPI_VERSION=1"
+          $env:LINKFLAGS = "/DEFAULTLIB:psapi.lib"
 
-          CFLAGS=-DPSAPI_VERSION=1 \
-          LDFLAGS=-lpsapi \
-          python waf all --target-arch=32bit --gcc
-          
-          export PATH="$PATH:/mingw64/bin"
-          CC=/mingw64/bin/x86_64-w64-mingw32-gcc.exe
-          unset AR
+          Set-Location bootloader
+          python waf all --target-arch=${{ matrix.target }}
 
-          CC="$CC" \
-          CFLAGS=-DPSAPI_VERSION=1 \
-          LDFLAGS=-lpsapi \
-          python waf all --target-arch=64bit --gcc
-          
       - name: Upload Waf config log
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: waf-config-log
+          name: waf-config-log-${{ matrix.arch }}
           path: bootloader/build/config.log
           if-no-files-found: ignore
 
-      - name: Build wheels
+      - name: Build wheel
+        shell: pwsh
         run: |
-          python -m pip install --upgrade pip hatchling
-
-          PYI_PLATFORM=Windows-32bit-intel \
-          PYI_WHEEL_TAG=win32 \
-          python -m hatchling build -t wheel
-
-          PYI_PLATFORM=Windows-64bit-intel \
-          PYI_WHEEL_TAG=win_amd64 \
+          $env:PYI_PLATFORM = "${{ matrix.pyi_platform }}"
+          $env:PYI_WHEEL_TAG = "${{ matrix.wheel_tag }}"
           python -m hatchling build -t wheel
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: pyinstaller-6.22.3-packages
+          name: pyinstaller-3.15-${{ matrix.arch }}-packages
           path: dist/*
